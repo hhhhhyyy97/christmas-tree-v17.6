@@ -193,6 +193,7 @@
         import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
         import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
         import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'; 
         import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 
@@ -222,7 +223,11 @@ const DB_NAME = "GrandTreeDB_v17_Clean";
         function loadMusicFromDB(){if(EXPORTED_DATA && EXPORTED_DATA.music) return Promise.resolve(dataURLtoBlob(EXPORTED_DATA.music)); if(!db)return Promise.resolve(null);return new Promise(r=>{db.transaction('music',"readonly").objectStore('music').get('bgm').onsuccess=e=>r(e.target.result?e.target.result.data:null)});}
         function dataURLtoBlob(dataurl) { var arr = dataurl.split(','), mime = arr[0].match(/:(.*?);/)[1], bstr = atob(arr[1]), n = bstr.length, u8arr = new Uint8Array(n); while(n--){ u8arr[n] = bstr.charCodeAt(n); } return new Blob([u8arr], {type:mime}); }
 
-        let scene, camera, renderer, composer, mainGroup, particleSystem=[], photoMeshGroup=new THREE.Group(), snowInstancedMesh, snowDummy=new THREE.Object3D(), snowData=[], clock=new THREE.Clock(), handLandmarker, videoElement, caneTexture, bgmAudio=new Audio(); bgmAudio.loop=true; let isMusicPlaying=false;
+        let scene, camera, renderer, composer, bloomPass, mainGroup, particleSystem=[], photoMeshGroup=new THREE.Group(), ornamentMeshes=[], ornamentData=[], dustPoints=null, snowPoints=null, topStarGroup=null, snowTime=0, snowOpacity=1, dustMix=0, clock=new THREE.Clock(), handLandmarker, videoElement, caneTexture, glowTexture, bgmAudio=new Audio(); bgmAudio.loop=true; let isMusicPlaying=false;
+        const _dummy = new THREE.Object3D();
+        const _vecA = new THREE.Vector3();
+        const _vecB = new THREE.Vector3();
+        const _matInv = new THREE.Matrix4();
 
         async function init() {
             if (EXPORTED_DATA) {
@@ -313,10 +318,16 @@ const DB_NAME = "GrandTreeDB_v17_Clean";
         // ================= V17.6.5: UI + Keyboard =================
 window.setupEvents = function() {
             window.addEventListener('resize', () => { 
-                camera.aspect = window.innerWidth/window.innerHeight; 
+                const w = window.innerWidth, h = window.innerHeight;
+                const dpr = Math.min(window.devicePixelRatio || 1, IS_MOBILE ? 1.75 : 2);
+                camera.aspect = w / h; 
                 camera.updateProjectionMatrix(); 
-                renderer.setSize(window.innerWidth, window.innerHeight); 
-                composer.setSize(window.innerWidth, window.innerHeight); 
+                renderer.setPixelRatio(dpr);
+                renderer.setSize(w, h); 
+                composer.setPixelRatio(dpr);
+                composer.setSize(w, h);
+                if (snowPoints) snowPoints.material.uniforms.uPixelRatio.value = dpr;
+                if (dustPoints) dustPoints.material.uniforms.uPixelRatio.value = dpr;
             });
             
             document.getElementById('file-input').addEventListener('change', (e) => {
@@ -367,51 +378,413 @@ window.addEventListener('keydown', (e) => {
             });
         }
 
-        function initThree() { const c=document.getElementById('canvas-container'); scene=new THREE.Scene(); scene.background=new THREE.Color(CONFIG.colors.bg); scene.fog=new THREE.FogExp2(CONFIG.colors.bg,0.01); camera=new THREE.PerspectiveCamera(42,window.innerWidth/window.innerHeight,0.1,1000); camera.position.set(0,2,CONFIG.camera.z); renderer=new THREE.WebGLRenderer({antialias:!IS_MOBILE,alpha:false,powerPreference:"high-performance"}); renderer.setSize(window.innerWidth,window.innerHeight); renderer.setPixelRatio(Math.min(window.devicePixelRatio,IS_MOBILE?1.6:2)); renderer.toneMapping=THREE.ReinhardToneMapping; renderer.toneMappingExposure=2.2; c.appendChild(renderer.domElement); mainGroup=new THREE.Group(); scene.add(mainGroup); }
-        function setupEnvironment() { const p=new THREE.PMREMGenerator(renderer); scene.environment=p.fromScene(new RoomEnvironment(),0.04).texture; }
-        function setupLights() { scene.add(new THREE.AmbientLight(0xffffff,0.6)); const i=new THREE.PointLight(0xffaa00,2,20); i.position.set(0,5,0); mainGroup.add(i); const s1=new THREE.SpotLight(0xffcc66,1200); s1.position.set(30,40,40); s1.angle=0.5; s1.penumbra=0.5; scene.add(s1); const s2=new THREE.SpotLight(0x6688ff,600); s2.position.set(-30,20,-30); scene.add(s2); const f=new THREE.DirectionalLight(0xffeebb,0.8); f.position.set(0,0,50); scene.add(f); }
-        function setupPostProcessing() { const r=new RenderPass(scene,camera); const b=new UnrealBloomPass(new THREE.Vector2(window.innerWidth,window.innerHeight),1.5,0.4,0.85); b.threshold=0.86; b.strength=IS_MOBILE?0.42:0.55; b.radius=IS_MOBILE?0.32:0.4; composer=new EffectComposer(renderer); composer.addPass(r); composer.addPass(b); }
-        function createTextures() { const c=document.createElement('canvas'); c.width=128; c.height=128; const x=c.getContext('2d'); x.fillStyle='#ffffff'; x.fillRect(0,0,128,128); x.fillStyle='#880000'; x.beginPath(); for(let i=-128;i<256;i+=32){x.moveTo(i,0);x.lineTo(i+32,128);x.lineTo(i+16,128);x.lineTo(i-16,0);} x.fill(); caneTexture=new THREE.CanvasTexture(c); caneTexture.wrapS=caneTexture.wrapT=THREE.RepeatWrapping; caneTexture.repeat.set(3,3); }
+        function initThree() {
+            const c = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(CONFIG.colors.bg);
+            scene.fog = new THREE.FogExp2(CONFIG.colors.bg, 0.0085);
+            camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 2, CONFIG.camera.z);
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance", stencil: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, IS_MOBILE ? 1.75 : 2));
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.28;
+            renderer.outputColorSpace = THREE.SRGBColorSpace;
+            c.appendChild(renderer.domElement);
+            mainGroup = new THREE.Group();
+            scene.add(mainGroup);
+        }
+        function setupEnvironment() {
+            const pmrem = new THREE.PMREMGenerator(renderer);
+            const envScene = new RoomEnvironment();
+            scene.environment = pmrem.fromScene(envScene, 0.06).texture;
+            envScene.dispose();
+            pmrem.dispose();
+        }
+        function setupLights() {
+            scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+            const i = new THREE.PointLight(0xffb84d, 2.4, 24); i.position.set(0, 5, 0); mainGroup.add(i);
+            const s1 = new THREE.SpotLight(0xffd27d, 1100); s1.position.set(30, 40, 40); s1.angle = 0.55; s1.penumbra = 0.7; scene.add(s1);
+            const s2 = new THREE.SpotLight(0x7aa0ff, 520); s2.position.set(-30, 20, -30); s2.penumbra = 0.7; scene.add(s2);
+            const f = new THREE.DirectionalLight(0xfff1d0, 0.9); f.position.set(0, 4, 50); scene.add(f);
+        }
+        function setupPostProcessing() {
+            const w = window.innerWidth, h = window.innerHeight;
+            const dpr = renderer.getPixelRatio();
+            const samples = renderer.capabilities.isWebGL2 ? (IS_MOBILE ? 2 : 4) : 0;
+            const rt = new THREE.WebGLRenderTarget(Math.max(1, Math.floor(w * dpr)), Math.max(1, Math.floor(h * dpr)), {
+                type: THREE.HalfFloatType,
+                samples: samples
+            });
+            composer = new EffectComposer(renderer, rt);
+            composer.setPixelRatio(dpr);
+            composer.setSize(w, h);
+            const r = new RenderPass(scene, camera);
+            bloomPass = new UnrealBloomPass(new THREE.Vector2(w, h), IS_MOBILE ? 0.36 : 0.46, IS_MOBILE ? 0.52 : 0.64, 0.76);
+            composer.addPass(r);
+            composer.addPass(bloomPass);
+            composer.addPass(new OutputPass());
+        }
+        function createTextures() {
+            const c = document.createElement('canvas'); c.width = 256; c.height = 256;
+            const x = c.getContext('2d');
+            x.fillStyle = '#ffffff'; x.fillRect(0, 0, 256, 256);
+            x.fillStyle = '#990000';
+            x.beginPath();
+            for (let i = -256; i < 512; i += 64) { x.moveTo(i, 0); x.lineTo(i + 64, 256); x.lineTo(i + 32, 256); x.lineTo(i - 32, 0); }
+            x.fill();
+            caneTexture = new THREE.CanvasTexture(c);
+            caneTexture.colorSpace = THREE.SRGBColorSpace;
+            caneTexture.wrapS = caneTexture.wrapT = THREE.RepeatWrapping;
+            caneTexture.repeat.set(3, 3);
+            caneTexture.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
 
-        window.updateSnowSettings=()=> { CONFIG.snow.sizeBase=parseFloat(document.getElementById('slider-snow-size').value); CONFIG.snow.count=parseInt(document.getElementById('slider-snow-count').value); createSnow(); };
-        window.updateSnowSpeed=(v)=> { CONFIG.snow.speed=parseFloat(v); };
+            const gc = document.createElement('canvas'); gc.width = 128; gc.height = 128;
+            const gx = gc.getContext('2d');
+            const grad = gx.createRadialGradient(64, 64, 0, 64, 64, 64);
+            grad.addColorStop(0, 'rgba(255, 245, 200, 1.0)');
+            grad.addColorStop(0.25, 'rgba(255, 215, 110, 0.65)');
+            grad.addColorStop(0.6, 'rgba(255, 180, 60, 0.18)');
+            grad.addColorStop(1, 'rgba(255, 160, 40, 0.0)');
+            gx.fillStyle = grad; gx.fillRect(0, 0, 128, 128);
+            glowTexture = new THREE.CanvasTexture(gc);
+            glowTexture.colorSpace = THREE.SRGBColorSpace;
+        }
+
+        window.updateSnowSettings = () => { CONFIG.snow.sizeBase = parseFloat(document.getElementById('slider-snow-size').value); CONFIG.snow.count = parseInt(document.getElementById('slider-snow-count').value); createSnow(); };
+        window.updateSnowSpeed = (v) => { CONFIG.snow.speed = parseFloat(v); };
         function createSnow() {
-            if(snowInstancedMesh){scene.remove(snowInstancedMesh); snowInstancedMesh.geometry.dispose(); snowInstancedMesh.material.dispose(); snowInstancedMesh=null; snowData=[];}
-            if(CONFIG.snow.count<=0)return;
-            const g=new THREE.IcosahedronGeometry(CONFIG.snow.sizeBase,0);
-            const m=new THREE.MeshPhysicalMaterial({color:0xffffff,metalness:0,roughness:0.15,transmission:0.9,thickness:0.5,envMapIntensity:1.5,clearcoat:1,clearcoatRoughness:0.1,ior:1.33});
-            snowInstancedMesh=new THREE.InstancedMesh(g,m,CONFIG.snow.count); snowInstancedMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-            for(let i=0;i<CONFIG.snow.count;i++){
-                snowDummy.position.set((Math.random()-0.5)*CONFIG.snow.range, Math.random()*CONFIG.snow.range, (Math.random()-0.5)*CONFIG.snow.range);
-                snowDummy.rotation.set(Math.random()*Math.PI,Math.random()*Math.PI,Math.random()*Math.PI);
-                const s=0.5+Math.random()*CONFIG.snow.sizeVar; snowDummy.scale.set(s,s,s); snowDummy.updateMatrix();
-                snowInstancedMesh.setMatrixAt(i,snowDummy.matrix);
-                snowData.push({vy:(Math.random()*0.5+0.8), rx:(Math.random()-0.5)*2, ry:(Math.random()-0.5)*2, rz:(Math.random()-0.5)*2});
-            } scene.add(snowInstancedMesh);
+            if (snowPoints) { scene.remove(snowPoints); snowPoints.geometry.dispose(); snowPoints.material.dispose(); snowPoints = null; }
+            const count = CONFIG.snow.count;
+            if (count <= 0) return;
+            const range = CONFIG.snow.range;
+            const positions = new Float32Array(count * 3);
+            const seeds = new Float32Array(count * 3); // x: fallSpeed, y: sizeFactor, z: phase
+            for (let i = 0; i < count; i++) {
+                const i3 = i * 3;
+                positions[i3] = (Math.random() - 0.5) * range;
+                positions[i3 + 1] = Math.random() * 65 - 25;
+                positions[i3 + 2] = (Math.random() - 0.5) * range;
+                seeds[i3] = 0.75 + Math.random() * 0.55;
+                seeds[i3 + 1] = 0.55 + Math.random() * (0.65 + CONFIG.snow.sizeVar * 3.0);
+                seeds[i3 + 2] = Math.random() * Math.PI * 2;
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 3));
+            const mat = new THREE.ShaderMaterial({
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+                uniforms: {
+                    uSnowTime: { value: snowTime },
+                    uTime: { value: 0 },
+                    uSize: { value: CONFIG.snow.sizeBase * 240.0 },
+                    uPixelRatio: { value: renderer.getPixelRatio() },
+                    uOpacity: { value: snowOpacity }
+                },
+                vertexShader: `
+                    attribute vec3 aSeed;
+                    uniform float uSnowTime;
+                    uniform float uTime;
+                    uniform float uSize;
+                    uniform float uPixelRatio;
+                    varying float vAlpha;
+                    void main() {
+                        vec3 p = position;
+                        float h = 65.0;
+                        p.y = mod(p.y - uSnowTime * aSeed.x + 25.0, h) - 25.0;
+                        p.x += sin(uTime * 0.55 + aSeed.z) * 1.8;
+                        p.z += cos(uTime * 0.38 + aSeed.z * 1.3) * 1.4;
+                        vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
+                        float dist = max(1.0, -mvPosition.z);
+                        gl_PointSize = clamp(uSize * aSeed.y * uPixelRatio / dist, 1.5, 42.0);
+                        float edgeFade = smoothstep(-25.0, -18.0, p.y) * (1.0 - smoothstep(34.0, 40.0, p.y));
+                        vAlpha = (0.45 + 0.45 * sin(uTime * 1.6 + aSeed.z)) * edgeFade;
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform float uOpacity;
+                    varying float vAlpha;
+                    void main() {
+                        vec2 uv = gl_PointCoord - 0.5;
+                        float r2 = dot(uv, uv);
+                        if (r2 > 0.25) discard;
+                        float soft = exp(-r2 * 14.0);
+                        float core = exp(-r2 * 48.0);
+                        float alpha = (soft * 0.65 + core * 0.45) * vAlpha * uOpacity;
+                        vec3 col = mix(vec3(0.86, 0.93, 1.0), vec3(1.0, 0.99, 0.96), core);
+                        gl_FragColor = vec4(col, alpha);
+                    }
+                `
+            });
+            snowPoints = new THREE.Points(geo, mat);
+            snowPoints.frustumCulled = false;
+            scene.add(snowPoints);
+        }
+
+        function computeTreePos(out) {
+            const h = CONFIG.particles.treeHeight;
+            const t = Math.pow(Math.random(), 0.82);
+            const y = (t * h) - (h * 0.5);
+            const rm = Math.max(0.45, CONFIG.particles.treeRadius * (1.0 - t));
+            const a = t * 52.0 * Math.PI + Math.random() * Math.PI * 2.0;
+            const r = rm * (0.72 + Math.random() * 0.38);
+            out.set(Math.cos(a) * r, y, Math.sin(a) * r);
+        }
+        function computeScatterPos(out, isDust) {
+            const rs = isDust ? (12 + Math.random() * 20) : (8 + Math.random() * 12);
+            const th = Math.random() * Math.PI * 2;
+            const ph = Math.acos(2 * Math.random() - 1);
+            out.set(rs * Math.sin(ph) * Math.cos(th), rs * Math.sin(ph) * Math.sin(th), rs * Math.cos(ph));
         }
 
         class Particle {
-            constructor(m,t,d=false){this.mesh=m;this.type=t;this.isDust=d;this.posTree=new THREE.Vector3();this.posScatter=new THREE.Vector3();this.baseScale=m.scale.x;this.photoId=null;const s=(t==='PHOTO')?0.3:2.0;this.spinSpeed=new THREE.Vector3((Math.random()-0.5)*s,(Math.random()-0.5)*s,(Math.random()-0.5)*s);this.calcPos();}
-            calcPos(){const h=CONFIG.particles.treeHeight;let t=Math.pow(Math.random(),0.8);const y=(t*h)-(h/2);let rm=Math.max(0.5,CONFIG.particles.treeRadius*(1.0-t));const a=t*50*Math.PI+Math.random()*Math.PI;const r=rm*(0.8+Math.random()*0.4);this.posTree.set(Math.cos(a)*r,y,Math.sin(a)*r);let rs=this.isDust?(12+Math.random()*20):(8+Math.random()*12);const th=Math.random()*Math.PI*2,ph=Math.acos(2*Math.random()-1);this.posScatter.set(rs*Math.sin(ph)*Math.cos(th),rs*Math.sin(ph)*Math.sin(th),rs*Math.cos(ph));}
-            update(dt,mode,ft){
-                let tg=this.posTree; if(mode==='SCATTER')tg=this.posScatter; else if(mode==='FOCUS'){if(this.mesh===ft){let off=new THREE.Vector3(0,1,38);if(STATE.focusType===1)off.set(-4,2,35);else if(STATE.focusType===2)off.set(3,0,32);else if(STATE.focusType===3)off.set(0,-2.5,30);const im=new THREE.Matrix4().copy(mainGroup.matrixWorld).invert();tg=off.applyMatrix4(im);}else tg=this.posScatter;}
-                const ls=(mode==='FOCUS'&&this.mesh===ft)?8.0:4.0; this.mesh.position.lerp(tg,ls*dt);
-                if(mode==='SCATTER'){this.mesh.rotation.x+=this.spinSpeed.x*dt;this.mesh.rotation.y+=this.spinSpeed.y*dt;this.mesh.rotation.z+=this.spinSpeed.z*dt;}else if(mode==='TREE'){this.mesh.rotation.x=THREE.MathUtils.lerp(this.mesh.rotation.x,0,dt);this.mesh.rotation.z=THREE.MathUtils.lerp(this.mesh.rotation.z,0,dt);this.mesh.rotation.y+=0.5*dt;}
-                if(mode==='FOCUS'&&this.mesh===ft){this.mesh.lookAt(camera.position);if(STATE.focusType===1)this.mesh.rotateZ(0.38);if(STATE.focusType===2)this.mesh.rotateZ(-0.15);if(STATE.focusType===3)this.mesh.rotateX(-0.4);}
-                let s=this.baseScale;if(this.isDust){s=this.baseScale*(0.8+0.4*Math.sin(clock.elapsedTime*4+this.mesh.id));if(mode==='TREE')s=0;}else if(mode==='SCATTER'&&this.type==='PHOTO')s=this.baseScale*2.5;else if(mode==='FOCUS'){if(this.mesh===ft){if(STATE.focusType===2)s=3.5;else if(STATE.focusType===3)s=4.8;else s=3.0;}else s=this.baseScale*0.8;}this.mesh.scale.lerp(new THREE.Vector3(s,s,s),6*dt);
+            constructor(m, t, d = false) {
+                this.mesh = m; this.type = t; this.isDust = d;
+                this.posTree = new THREE.Vector3(); this.posScatter = new THREE.Vector3();
+                this.baseScale = m.scale.x; this.photoId = null;
+                const s = (t === 'PHOTO') ? 0.3 : 2.0;
+                this.spinSpeed = new THREE.Vector3((Math.random() - 0.5) * s, (Math.random() - 0.5) * s, (Math.random() - 0.5) * s);
+                this.calcPos();
+            }
+            calcPos() {
+                computeTreePos(this.posTree);
+                computeScatterPos(this.posScatter, this.isDust);
+            }
+            update(dt, mode, ft) {
+                let tg = this.posTree;
+                if (mode === 'SCATTER') tg = this.posScatter;
+                else if (mode === 'FOCUS') {
+                    if (this.mesh === ft) {
+                        _vecA.set(0, 1, 38);
+                        if (STATE.focusType === 1) _vecA.set(-4, 2, 35);
+                        else if (STATE.focusType === 2) _vecA.set(3, 0, 32);
+                        else if (STATE.focusType === 3) _vecA.set(0, -2.5, 30);
+                        _matInv.copy(mainGroup.matrixWorld).invert();
+                        tg = _vecA.applyMatrix4(_matInv);
+                    } else tg = this.posScatter;
+                }
+                const ls = (mode === 'FOCUS' && this.mesh === ft) ? 8.0 : 4.2;
+                const alpha = 1 - Math.exp(-ls * dt);
+                this.mesh.position.lerp(tg, alpha);
+                if (mode === 'SCATTER') {
+                    this.mesh.rotation.x += this.spinSpeed.x * dt;
+                    this.mesh.rotation.y += this.spinSpeed.y * dt;
+                    this.mesh.rotation.z += this.spinSpeed.z * dt;
+                } else if (mode === 'TREE') {
+                    const rAlpha = 1 - Math.exp(-2.2 * dt);
+                    this.mesh.rotation.x = THREE.MathUtils.lerp(this.mesh.rotation.x, 0, rAlpha);
+                    this.mesh.rotation.z = THREE.MathUtils.lerp(this.mesh.rotation.z, 0, rAlpha);
+                    this.mesh.rotation.y += 0.45 * dt;
+                }
+                if (mode === 'FOCUS' && this.mesh === ft) {
+                    this.mesh.lookAt(camera.position);
+                    if (STATE.focusType === 1) this.mesh.rotateZ(0.38);
+                    if (STATE.focusType === 2) this.mesh.rotateZ(-0.15);
+                    if (STATE.focusType === 3) this.mesh.rotateX(-0.4);
+                }
+                let s = this.baseScale;
+                if (mode === 'SCATTER' && this.type === 'PHOTO') s = this.baseScale * 2.5;
+                else if (mode === 'FOCUS') {
+                    if (this.mesh === ft) {
+                        if (STATE.focusType === 2) s = 3.5;
+                        else if (STATE.focusType === 3) s = 4.8;
+                        else s = 3.0;
+                    } else s = this.baseScale * 0.8;
+                }
+                const sAlpha = 1 - Math.exp(-6.0 * dt);
+                _vecB.set(s, s, s);
+                this.mesh.scale.lerp(_vecB, sAlpha);
+            }
+        }
+
+        function disposeOrnamentMeshes() {
+            ornamentMeshes.forEach(m => {
+                mainGroup.remove(m);
+                m.geometry.dispose();
+                m.material.dispose();
+            });
+            ornamentMeshes = [];
+            ornamentData = [];
+            if (topStarGroup) {
+                mainGroup.remove(topStarGroup);
+                topStarGroup.traverse(o => {
+                    if (o.geometry) o.geometry.dispose();
+                    if (o.material) o.material.dispose();
+                });
+                topStarGroup = null;
             }
         }
 
         function createParticles() {
-            const sg=new THREE.SphereGeometry(0.5,32,32); const bg=new THREE.BoxGeometry(0.55,0.55,0.55); const c=new THREE.CatmullRomCurve3([new THREE.Vector3(0,-0.5,0),new THREE.Vector3(0,0.3,0),new THREE.Vector3(0.1,0.5,0),new THREE.Vector3(0.3,0.4,0)]); const cg=new THREE.TubeGeometry(c,16,0.08,8,false);
-            const gm=new THREE.MeshStandardMaterial({color:CONFIG.colors.champagneGold,metalness:1,roughness:0.1,envMapIntensity:2,emissive:0x443300,emissiveIntensity:0.3});
-            const grm=new THREE.MeshStandardMaterial({color:CONFIG.colors.deepGreen,metalness:0.2,roughness:0.8,emissive:0x002200,emissiveIntensity:0.2});
-            const rm=new THREE.MeshPhysicalMaterial({color:CONFIG.colors.accentRed,metalness:0.3,roughness:0.2,clearcoat:1,emissive:0x330000});
-            const cm=new THREE.MeshStandardMaterial({map:caneTexture,roughness:0.4});
-            for(let i=0;i<CONFIG.particles.count;i++){const r=Math.random();let m,t;if(r<0.4){m=new THREE.Mesh(bg,grm);t='BOX';}else if(r<0.7){m=new THREE.Mesh(bg,gm);t='GOLD_BOX';}else if(r<0.92){m=new THREE.Mesh(sg,gm);t='GOLD_SPHERE';}else if(r<0.97){m=new THREE.Mesh(sg,rm);t='RED';}else{m=new THREE.Mesh(cg,cm);t='CANE';}const s=0.4+Math.random()*0.5;m.scale.set(s,s,s);m.rotation.set(Math.random()*6,Math.random()*6,Math.random()*6);mainGroup.add(m);particleSystem.push(new Particle(m,t,false));}
-            const st=new THREE.Mesh(new THREE.OctahedronGeometry(1.2,0),new THREE.MeshStandardMaterial({color:0xffdd88,emissive:0xffaa00,emissiveIntensity:1,metalness:1,roughness:0}));st.position.set(0,CONFIG.particles.treeHeight/2+1.2,0);mainGroup.add(st);mainGroup.add(photoMeshGroup);
+            disposeOrnamentMeshes();
+            // 使用光滑圆润几何体替代生硬方块，配合 InstancedMesh 合并 Draw Call，显著减少颗粒感并大幅提升帧率
+            const foliageGeo = new THREE.SphereGeometry(0.46, 12, 10);
+            const goldGemGeo = new THREE.IcosahedronGeometry(0.40, 2);
+            const goldBallGeo = new THREE.SphereGeometry(0.44, 16, 14);
+            const redBallGeo = new THREE.SphereGeometry(0.46, 16, 14);
+            const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(0, -0.5, 0), new THREE.Vector3(0, 0.3, 0), new THREE.Vector3(0.1, 0.5, 0), new THREE.Vector3(0.3, 0.4, 0)]);
+            const caneGeo = new THREE.TubeGeometry(curve, 14, 0.085, 8, false);
+
+            const foliageMat = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.14, roughness: 0.58, envMapIntensity: 1.1, emissive: 0x042612, emissiveIntensity: 0.32 });
+            const goldGemMat = new THREE.MeshStandardMaterial({ color: CONFIG.colors.champagneGold, metalness: 0.88, roughness: 0.24, envMapIntensity: 1.6, emissive: 0x4a3608, emissiveIntensity: 0.28 });
+            const goldBallMat = new THREE.MeshStandardMaterial({ color: 0xffe48a, metalness: 0.92, roughness: 0.18, envMapIntensity: 1.8, emissive: 0x443004, emissiveIntensity: 0.25 });
+            const redBallMat = new THREE.MeshPhysicalMaterial({ color: 0xb8101c, metalness: 0.22, roughness: 0.18, clearcoat: 0.9, clearcoatRoughness: 0.12, emissive: 0x380408, emissiveIntensity: 0.28 });
+            const caneMat = new THREE.MeshStandardMaterial({ map: caneTexture, roughness: 0.35, metalness: 0.05 });
+
+            const buckets = [[], [], [], [], []];
+            const total = CONFIG.particles.count;
+            for (let i = 0; i < total; i++) {
+                const r = Math.random();
+                const bi = r < 0.44 ? 0 : (r < 0.72 ? 1 : (r < 0.91 ? 2 : (r < 0.97 ? 3 : 4)));
+                const posTree = new THREE.Vector3();
+                const posScatter = new THREE.Vector3();
+                computeTreePos(posTree);
+                computeScatterPos(posScatter, false);
+                const baseScale = bi === 0 ? (0.58 + Math.random() * 0.55) : (0.42 + Math.random() * 0.48);
+                buckets[bi].push({
+                    pos: posTree.clone(),
+                    posTree,
+                    posScatter,
+                    rotX: Math.random() * 6.28,
+                    rotY: Math.random() * 6.28,
+                    rotZ: Math.random() * 6.28,
+                    spinX: (Math.random() - 0.5) * 1.8,
+                    spinY: (Math.random() - 0.5) * 1.8,
+                    spinZ: (Math.random() - 0.5) * 1.8,
+                    baseScale,
+                    scale: baseScale
+                });
+            }
+
+            const specs = [
+                { geo: foliageGeo, mat: foliageMat, tintFoliage: true },
+                { geo: goldGemGeo, mat: goldGemMat, tintFoliage: false },
+                { geo: goldBallGeo, mat: goldBallMat, tintFoliage: false },
+                { geo: redBallGeo, mat: redBallMat, tintFoliage: false },
+                { geo: caneGeo, mat: caneMat, tintFoliage: false }
+            ];
+            const tmpColor = new THREE.Color();
+            specs.forEach((sp, bi) => {
+                const items = buckets[bi];
+                if (items.length === 0) { sp.geo.dispose(); sp.mat.dispose(); return; }
+                const im = new THREE.InstancedMesh(sp.geo, sp.mat, items.length);
+                im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+                im.frustumCulled = false;
+                for (let i = 0; i < items.length; i++) {
+                    const it = items[i];
+                    _dummy.position.copy(it.pos);
+                    _dummy.rotation.set(it.rotX, it.rotY, it.rotZ);
+                    _dummy.scale.setScalar(it.scale);
+                    _dummy.updateMatrix();
+                    im.setMatrixAt(i, _dummy.matrix);
+                    if (sp.tintFoliage) {
+                        // 自然松针深浅渐变，让树体柔和立体
+                        tmpColor.setHSL(0.38 + (Math.random() - 0.5) * 0.05, 0.68, 0.09 + Math.random() * 0.09);
+                        im.setColorAt(i, tmpColor);
+                    }
+                }
+                im.instanceMatrix.needsUpdate = true;
+                if (im.instanceColor) im.instanceColor.needsUpdate = true;
+                mainGroup.add(im);
+                ornamentMeshes.push(im);
+                ornamentData.push(items);
+            });
+
+            // 柔光树顶之星 + 光晕精灵
+            topStarGroup = new THREE.Group();
+            topStarGroup.position.set(0, CONFIG.particles.treeHeight / 2 + 1.25, 0);
+            const starCore = new THREE.Mesh(
+                new THREE.OctahedronGeometry(1.15, 1),
+                new THREE.MeshStandardMaterial({ color: 0xffe699, emissive: 0xffb833, emissiveIntensity: 1.35, metalness: 0.9, roughness: 0.15 })
+            );
+            topStarGroup.add(starCore);
+            if (glowTexture) {
+                const haloMat = new THREE.SpriteMaterial({ map: glowTexture, color: 0xffd97d, transparent: true, opacity: 0.75, blending: THREE.AdditiveBlending, depthWrite: false });
+                const halo = new THREE.Sprite(haloMat);
+                halo.scale.set(6.5, 6.5, 1);
+                topStarGroup.add(halo);
+            }
+            mainGroup.add(topStarGroup);
+            if (!photoMeshGroup.parent) mainGroup.add(photoMeshGroup);
         }
-        function createDust(){const g=new THREE.TetrahedronGeometry(0.08,0);const m=new THREE.MeshBasicMaterial({color:0xffeebb,transparent:true,opacity:0.8});for(let i=0;i<CONFIG.particles.dustCount;i++){const ms=new THREE.Mesh(g,m);ms.scale.setScalar(0.5+Math.random());mainGroup.add(ms);particleSystem.push(new Particle(ms,'DUST',true));}}
+
+        function createDust() {
+            if (dustPoints) {
+                mainGroup.remove(dustPoints);
+                dustPoints.geometry.dispose();
+                dustPoints.material.dispose();
+                dustPoints = null;
+            }
+            const count = CONFIG.particles.dustCount;
+            if (count <= 0) return;
+            const posTree = new Float32Array(count * 3);
+            const posScatter = new Float32Array(count * 3);
+            const scales = new Float32Array(count);
+            const phases = new Float32Array(count);
+            const v = new THREE.Vector3();
+            for (let i = 0; i < count; i++) {
+                const i3 = i * 3;
+                computeTreePos(v);
+                posTree[i3] = v.x; posTree[i3 + 1] = v.y; posTree[i3 + 2] = v.z;
+                computeScatterPos(v, true);
+                posScatter[i3] = v.x; posScatter[i3 + 1] = v.y; posScatter[i3 + 2] = v.z;
+                scales[i] = 0.65 + Math.random() * 1.15;
+                phases[i] = Math.random() * Math.PI * 2;
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(posTree, 3));
+            geo.setAttribute('aPosScatter', new THREE.BufferAttribute(posScatter, 3));
+            geo.setAttribute('aScale', new THREE.BufferAttribute(scales, 1));
+            geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+            const mat = new THREE.ShaderMaterial({
+                transparent: true,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending,
+                uniforms: {
+                    uMix: { value: dustMix },
+                    uTime: { value: 0 },
+                    uPixelRatio: { value: renderer.getPixelRatio() }
+                },
+                vertexShader: `
+                    attribute vec3 aPosScatter;
+                    attribute float aScale;
+                    attribute float aPhase;
+                    uniform float uMix;
+                    uniform float uTime;
+                    uniform float uPixelRatio;
+                    varying float vTwinkle;
+                    void main() {
+                        vec3 p = mix(position, aPosScatter, uMix);
+                        float pulse = 0.72 + 0.28 * sin(uTime * 2.4 + aPhase);
+                        vTwinkle = pulse * smoothstep(0.02, 0.95, uMix);
+                        vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
+                        float dist = max(1.0, -mvPosition.z);
+                        gl_PointSize = clamp(24.0 * aScale * pulse * uMix * uPixelRatio / dist, 0.0, 28.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    varying float vTwinkle;
+                    void main() {
+                        if (vTwinkle < 0.01) discard;
+                        vec2 uv = gl_PointCoord - 0.5;
+                        float r2 = dot(uv, uv);
+                        if (r2 > 0.25) discard;
+                        float glow = exp(-r2 * 16.0);
+                        float core = exp(-r2 * 52.0);
+                        vec3 col = mix(vec3(1.0, 0.85, 0.48), vec3(1.0, 0.98, 0.90), core);
+                        gl_FragColor = vec4(col, (glow * 0.65 + core * 0.5) * vTwinkle);
+                    }
+                `
+            });
+            dustPoints = new THREE.Points(geo, mat);
+            dustPoints.frustumCulled = false;
+            mainGroup.add(dustPoints);
+        }
         function createDefaultPhotos(){const c=document.createElement('canvas');c.width=512;c.height=512;const x=c.getContext('2d');x.fillStyle='#050505';x.fillRect(0,0,512,512);x.strokeStyle='#eebb66';x.lineWidth=15;x.strokeRect(20,20,472,472);x.font='500 60px Times New Roman';x.fillStyle='#eebb66';x.textAlign='center';x.fillText("JOYEUX",256,230);x.fillText("NOEL",256,300);createPhotoTexture(c.toDataURL(),'default');}
         function createPhotoTexture(b,id){
             const img=new Image();
@@ -449,7 +822,14 @@ window.addEventListener('keydown', (e) => {
             const aspect=imgObj.width/imgObj.height; let w=1.2,h=1.2; if(aspect>1)h=w/aspect; else w=h*aspect;
             const fg=new THREE.BoxGeometry(w+0.2,h+0.2,0.05); const fm=new THREE.MeshStandardMaterial({color:0xbfa06a,metalness:0.35,roughness:0.6,envMapIntensity:0.35,toneMapped:true}); const f=new THREE.Mesh(fg,fm); const pg=new THREE.PlaneGeometry(w,h); const pm=new THREE.MeshBasicMaterial({map:t,toneMapped:false}); pm.color.setRGB(0.85,0.85,0.85); const p=new THREE.Mesh(pg,pm); p.position.z=0.04; const g=new THREE.Group(); g.add(f); g.add(p); const s=0.8; g.scale.set(s,s,s); photoMeshGroup.add(g); const pt=new Particle(g,'PHOTO',false); pt.photoId=id; pt.texture=t; particleSystem.push(pt);
         }
-        window.applyParticleSettings=()=>{const ph=particleSystem.filter(p=>p.type==='PHOTO');const tr=[];mainGroup.children.forEach(c=>{if(c!==photoMeshGroup)tr.push(c)});tr.forEach(c=>mainGroup.remove(c));particleSystem=[...ph];CONFIG.particles.count=parseInt(document.getElementById('slider-tree').value);CONFIG.particles.dustCount=parseInt(document.getElementById('slider-dust').value);createParticles();createDust();createSnow();};
+        window.applyParticleSettings = () => {
+            particleSystem = particleSystem.filter(p => p.type === 'PHOTO');
+            CONFIG.particles.count = parseInt(document.getElementById('slider-tree').value, 10);
+            CONFIG.particles.dustCount = parseInt(document.getElementById('slider-dust').value, 10);
+            createParticles();
+            createDust();
+            createSnow();
+        };
 
         // ---------- 摄像头 / 手势：带可见状态与重试 ----------
         let CAM_STATE = 'idle', camStream = null, camStarting = false;
@@ -544,61 +924,114 @@ window.addEventListener('keydown', (e) => {
         window.addEventListener('pagehide', () => {
             if (camStream) camStream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
         });
-        function renderWebcamPreview(){const c=document.getElementById('webcam-canvas'),x=c.getContext('2d',{willReadFrequently:true});function d(){if(videoElement.readyState>=2)x.drawImage(videoElement,0,0,c.width,c.height);requestAnimationFrame(d)}d()}
+        function renderWebcamPreview(){const c=document.getElementById('webcam-canvas'),x=c.getContext('2d',{willReadFrequently:true});function d(){if(STATE.cameraVisible&&CAM_STATE==='live'&&videoElement&&videoElement.readyState>=2)x.drawImage(videoElement,0,0,c.width,c.height);requestAnimationFrame(d)}d()}
         let lvt=-1,lastDetect=0;async function predictWebcam(){if(videoElement&&handLandmarker&&videoElement.readyState>=2&&videoElement.currentTime!==lvt){const now=performance.now();if(now-lastDetect>=(IS_MOBILE?70:33)){lastDetect=now;lvt=videoElement.currentTime;try{const r=handLandmarker.detectForVideo(videoElement,now);processGestures(r);refreshHint();document.getElementById('cam-status').classList.toggle('active',r.landmarks.length>0);}catch(e){console.warn(e);}}}requestAnimationFrame(predictWebcam);}
         function processGestures(r){if(r.landmarks&&r.landmarks.length>0){STATE.hand.detected=true;const lm=r.landmarks[0];STATE.hand.x=(lm[9].x-0.5)*2;STATE.hand.y=(lm[9].y-0.5)*2;const thumb=lm[4],index=lm[8],wrist=lm[0],middle=lm[12];const pd=Math.hypot(thumb.x-index.x,thumb.y-index.y);const od=Math.hypot(middle.x-wrist.x,middle.y-wrist.y);if(STATE.mode==='FOCUS'){if(pd>0.1)setMode('SCATTER');return;}if(pd<0.05&&STATE.mode!=='FOCUS')triggerPhotoGrab();else if(od>0.4)setMode('SCATTER');else if(od<0.2)setMode('TREE');}else STATE.hand.detected=false;}
 
-        window.setupEvents=()=>{
-            window.addEventListener('resize',()=>{camera.aspect=window.innerWidth/window.innerHeight;camera.updateProjectionMatrix();renderer.setSize(window.innerWidth,window.innerHeight);composer.setSize(window.innerWidth,window.innerHeight)});
-            document.getElementById('file-input').addEventListener('change',e=>{Array.from(e.target.files).forEach(f=>{const r=new FileReader();r.onload=ev=>{const i=new Image();i.src=ev.target.result;i.onload=()=>{const id=savePhotoToDB(ev.target.result);createPhotoTexture(ev.target.result,id)}};r.readAsDataURL(f)})});
-            document.getElementById('music-input').addEventListener('change',e=>{const f=e.target.files[0];if(f){saveMusicToDB(f);bgmAudio.src=URL.createObjectURL(f);bgmAudio.play().then(()=>{isMusicPlaying=true;updatePlayBtnUI(true)}).catch(console.error)}});
-            
-            // 键盘交互
-window.addEventListener('keydown', (e) => {
-                if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-                const code = e.code;
-                const k = e.key.toLowerCase();
-                
-                if (k === 'h') window.toggleUI();
-                if (code === 'Space') { e.preventDefault(); setMode('TREE'); }
-                if (k === 'z') setMode('SCATTER');
-                if (k === 'x') triggerPhotoGrab();
-
-                if (code === 'ArrowUp') manualRotateState.x = -1;
-                if (code === 'ArrowDown') manualRotateState.x = 1;
-                if (code === 'ArrowLeft') manualRotateState.y = -1;
-                if (code === 'ArrowRight') manualRotateState.y = 1;
-            });
-            window.addEventListener('keyup', (e) => {
-                const code = e.code;
-                if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) manualRotateState = { x: 0, y: 0 };
-            });
-        }
         window.openDeleteManager=async()=>{document.getElementById('delete-manager').classList.remove('hidden');const g=document.getElementById('photo-grid');g.innerHTML='';const ps=await loadPhotosFromDB();if(!ps||ps.length===0)g.innerHTML='<div style="color:#888;">暂无照片</div>';else ps.forEach(p=>{const d=document.createElement('div');d.className='photo-item';const i=document.createElement('img');i.className='photo-thumb';i.src=p.data;const b=document.createElement('div');b.className='delete-x';b.innerText='X';b.onclick=e=>{e.stopPropagation();confirmDelete(p.id,d)};d.appendChild(i);d.appendChild(b);g.appendChild(d)})}
         window.confirmDelete=(id,el)=>{deletePhotoFromDB(id);el.remove();const p=particleSystem.find(pa=>pa.photoId===id);if(p){photoMeshGroup.remove(p.mesh);particleSystem.splice(particleSystem.indexOf(p),1)}}
         window.clearAllPhotos=()=>{if(confirm("确定要清空所有照片吗？")){clearPhotosDB();particleSystem.filter(p=>p.type==='PHOTO').forEach(p=>photoMeshGroup.remove(p.mesh));particleSystem=particleSystem.filter(p=>p.type!=='PHOTO');window.openDeleteManager()}}
         window.closeDeleteManager=()=>{document.getElementById('delete-manager').classList.add('hidden')}
 
         function animate() {
-            requestAnimationFrame(animate); const dt=Math.min(clock.getDelta(),0.05); const et=clock.getElapsedTime();
-            if(snowInstancedMesh&&STATE.mode==='TREE'){
-                snowInstancedMesh.visible=true;
-                for(let i=0;i<CONFIG.snow.count;i++){
-                    snowInstancedMesh.getMatrixAt(i,snowDummy.matrix);snowDummy.matrix.decompose(snowDummy.position,snowDummy.quaternion,snowDummy.scale);const d=snowData[i];
-                    snowDummy.position.y-=d.vy*CONFIG.snow.speed*dt;snowDummy.position.x+=Math.sin(et*0.5+i)*2.5*dt;snowDummy.position.z+=Math.cos(et*0.3+i)*1.5*dt;
-                    snowDummy.rotation.x+=d.rx*dt;snowDummy.rotation.y+=d.ry*dt;snowDummy.rotation.z+=d.rz*dt;
-                    if(snowDummy.position.y<-25){snowDummy.position.y=40;snowDummy.position.x=(Math.random()-0.5)*CONFIG.snow.range;snowDummy.position.z=(Math.random()-0.5)*CONFIG.snow.range;}
-                    snowDummy.updateMatrix();snowInstancedMesh.setMatrixAt(i,snowDummy.matrix);
-                } snowInstancedMesh.instanceMatrix.needsUpdate=true;
-            } else if(snowInstancedMesh)snowInstancedMesh.visible=false;
+            requestAnimationFrame(animate);
+            const dt = Math.min(clock.getDelta(), 0.05);
+            const et = clock.getElapsedTime();
+            const mode = STATE.mode;
 
-            // Updated Rotation Logic
-if(manualRotateState.x!==0||manualRotateState.y!==0){const s=CONFIG.interaction.rotationSpeed*2.0;STATE.rotation.x+=manualRotateState.x*s*dt;STATE.rotation.y+=manualRotateState.y*s*dt;}
-            else if(STATE.mode==='SCATTER'&&STATE.hand.detected){const th=0.3,s=CONFIG.interaction.rotationSpeed;if(STATE.hand.x>th)STATE.rotation.y-=s*dt*(STATE.hand.x-th);else if(STATE.hand.x<-th)STATE.rotation.y-=s*dt*(STATE.hand.x+th);if(STATE.hand.y<-th)STATE.rotation.x+=s*dt*(-STATE.hand.y-th);else if(STATE.hand.y>th)STATE.rotation.x-=s*dt*(STATE.hand.y-th);}
-            else{if(STATE.mode==='TREE'){STATE.rotation.y+=0.3*dt;STATE.rotation.x+=(0-STATE.rotation.x)*2.0*dt;}else STATE.rotation.y+=0.1*dt;}
-            
-            mainGroup.rotation.y=STATE.rotation.y;mainGroup.rotation.x=STATE.rotation.x;
-            particleSystem.forEach(p=>p.update(dt,STATE.mode,STATE.focusTarget));
+            // GPU 雪花平滑更新（零 CPU 遍历）
+            const targetSnowOpacity = mode === 'TREE' ? 1.0 : 0.0;
+            snowOpacity += (targetSnowOpacity - snowOpacity) * (1 - Math.exp(-5.0 * dt));
+            if (snowPoints) {
+                snowPoints.visible = snowOpacity > 0.01;
+                if (snowPoints.visible) {
+                    snowTime += dt * CONFIG.snow.speed;
+                    snowPoints.material.uniforms.uSnowTime.value = snowTime;
+                    snowPoints.material.uniforms.uTime.value = et;
+                    snowPoints.material.uniforms.uOpacity.value = snowOpacity;
+                }
+            }
+
+            // GPU 星尘平滑过渡（零 CPU 遍历）
+            const targetDustMix = mode === 'TREE' ? 0.0 : 1.0;
+            dustMix += (targetDustMix - dustMix) * (1 - Math.exp(-4.0 * dt));
+            if (dustPoints) {
+                dustPoints.visible = dustMix > 0.005;
+                if (dustPoints.visible) {
+                    dustPoints.material.uniforms.uMix.value = dustMix;
+                    dustPoints.material.uniforms.uTime.value = et;
+                }
+            }
+
+            // 主体旋转逻辑（帧率无关阻尼）
+            if (manualRotateState.x !== 0 || manualRotateState.y !== 0) {
+                const s = CONFIG.interaction.rotationSpeed * 2.0;
+                STATE.rotation.x += manualRotateState.x * s * dt;
+                STATE.rotation.y += manualRotateState.y * s * dt;
+            } else if (mode === 'SCATTER' && STATE.hand.detected) {
+                const th = 0.3, s = CONFIG.interaction.rotationSpeed;
+                if (STATE.hand.x > th) STATE.rotation.y -= s * dt * (STATE.hand.x - th);
+                else if (STATE.hand.x < -th) STATE.rotation.y -= s * dt * (STATE.hand.x + th);
+                if (STATE.hand.y < -th) STATE.rotation.x += s * dt * (-STATE.hand.y - th);
+                else if (STATE.hand.y > th) STATE.rotation.x -= s * dt * (STATE.hand.y - th);
+            } else {
+                if (mode === 'TREE') {
+                    STATE.rotation.y += 0.28 * dt;
+                    STATE.rotation.x += (0 - STATE.rotation.x) * (1 - Math.exp(-2.2 * dt));
+                } else {
+                    STATE.rotation.y += 0.1 * dt;
+                }
+            }
+
+            mainGroup.rotation.y = STATE.rotation.y;
+            mainGroup.rotation.x = STATE.rotation.x;
+
+            // InstancedMesh 零分配更新（5 个 Draw Call 替代 1500+ Draw Call）
+            const posAlpha = 1 - Math.exp(-4.2 * dt);
+            const rotAlpha = 1 - Math.exp(-2.0 * dt);
+            const scaleAlpha = 1 - Math.exp(-6.0 * dt);
+            const isTree = mode === 'TREE';
+            const isScatter = mode === 'SCATTER';
+            const isFocus = mode === 'FOCUS';
+
+            for (let b = 0; b < ornamentMeshes.length; b++) {
+                const im = ornamentMeshes[b];
+                const items = ornamentData[b];
+                for (let i = 0, len = items.length; i < len; i++) {
+                    const it = items[i];
+                    const tg = isTree ? it.posTree : it.posScatter;
+                    it.pos.x += (tg.x - it.pos.x) * posAlpha;
+                    it.pos.y += (tg.y - it.pos.y) * posAlpha;
+                    it.pos.z += (tg.z - it.pos.z) * posAlpha;
+                    if (isScatter) {
+                        it.rotX += it.spinX * dt;
+                        it.rotY += it.spinY * dt;
+                        it.rotZ += it.spinZ * dt;
+                    } else if (isTree) {
+                        it.rotX += (0 - it.rotX) * rotAlpha;
+                        it.rotZ += (0 - it.rotZ) * rotAlpha;
+                        it.rotY += 0.45 * dt;
+                    }
+                    const targetScale = isFocus ? it.baseScale * 0.8 : it.baseScale;
+                    it.scale += (targetScale - it.scale) * scaleAlpha;
+                    _dummy.position.copy(it.pos);
+                    _dummy.rotation.set(it.rotX, it.rotY, it.rotZ);
+                    _dummy.scale.setScalar(it.scale);
+                    _dummy.updateMatrix();
+                    im.setMatrixAt(i, _dummy.matrix);
+                }
+                im.instanceMatrix.needsUpdate = true;
+            }
+
+            if (topStarGroup) {
+                topStarGroup.rotation.y = et * 0.6;
+                const sp = 1.0 + 0.06 * Math.sin(et * 2.5);
+                topStarGroup.scale.setScalar(sp);
+            }
+
+            for (let i = 0; i < particleSystem.length; i++) {
+                particleSystem[i].update(dt, mode, STATE.focusTarget);
+            }
             composer.render();
         }
         // ================= 移动端运行时 (v17.6.5-m) =================
