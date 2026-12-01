@@ -4,6 +4,7 @@
 
 - 在线体验：https://hhhhhyyy97.github.io/christmas-tree-v17.6/
 - 源码来源：https://github.com/Hwescon/christmas-tree-v17.6
+- 内置照片：页面已内嵌 10 张共享照片，所有访问者都能看到；在「设置 → + 上传照片」仍可添加本机照片（仅保存在自己的浏览器）。
 
 ## 使用说明
 - 需要 HTTPS（GitHub Pages 已满足）并允许摄像头权限；手势识别依赖外网 CDN（jsdelivr / Google）。
